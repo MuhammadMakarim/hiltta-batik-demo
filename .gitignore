@@ -2,5 +2,11 @@
 Thumbs.db
 __pycache__/
 *.pyc
-.vscode/
-.idea/
+.venv*/
+venv/
+checkpoints/*.pt
+checkpoints/*.pth
+checkpoints/*.ckpt
+checkpoints/*.safetensors
+hasil_lokal/
+.env

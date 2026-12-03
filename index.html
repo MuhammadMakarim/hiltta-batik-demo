@@ -3,240 +3,199 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>HILTTA Batik Studio — Antarmuka Demo Generasi Motif (Checkpoint 8)</title>
-  <link rel="stylesheet" href="css/style.css">
+  <title>Generator Batik HILTTA (GPU Lokal Offline)</title>
+  <style>
+    :root {
+      --bg: #f6f3ed; --card: #ffffff; --border: #ddd3c4;
+      --ink: #1f252c; --muted: #5d6570; --indigo: #1b365d; --sogan: #8c4f1e;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+    .wrap { max-width: 980px; margin: 24px auto; padding: 0 16px; }
+    .topbar {
+      background: var(--indigo); color: #fff; padding: 14px 18px; border-radius: 10px;
+      display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center;
+      border-bottom: 3px solid var(--sogan);
+    }
+    .topbar h1 { margin: 0; font-size: 1.2rem; }
+    .topbar small { display: block; color: #d5dfec; font-size: 0.8rem; margin-top: 2px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 18px; align-items: start; }
+    @media (max-width: 780px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+    }
+    label { display: block; font-size: 0.82rem; font-weight: 600; margin: 10px 0 5px; }
+    textarea, select, input[type="number"] {
+      width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 7px;
+      font-family: inherit; font-size: 0.9rem; background: #fff;
+    }
+    .row-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 6px; }
+    .check-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.84rem; cursor: pointer; }
+    .btn {
+      width: 100%; margin-top: 14px; padding: 11px 16px; border: none; border-radius: 8px;
+      background: var(--indigo); color: #fff; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+    }
+    .btn:hover { background: #132744; }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-dl { display: inline-block; text-align: center; text-decoration: none; background: var(--sogan); margin-top: 10px; }
+    .stage {
+      width: 100%; aspect-ratio: 1 / 1; border: 1px solid var(--border); border-radius: 8px;
+      background: #efe9de; display: flex; align-items: center; justify-content: center; overflow: hidden;
+      color: var(--muted); font-size: 0.88rem; text-align: center; padding: 14px;
+    }
+    .stage img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .meta { margin-top: 10px; font-size: 0.8rem; color: var(--muted); line-height: 1.45; }
+    .pill { display: inline-block; background: rgba(255,255,255,0.16); padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; }
+    code { background: #f2ede4; padding: 2px 5px; border-radius: 4px; font-size: 0.76rem; word-break: break-word; }
+  </style>
 </head>
 <body>
-  <header class="site-header">
-    <div class="container header-top">
-      <div class="brand">
-        <h1>HILTTA-Batik Studio</h1>
-        <p>Demonstrasi Generasi Motif Batik Jawa Timur &amp; Retensi Pakem Klasik (<em>Checkpoint 8</em>)</p>
+  <div class="wrap">
+    <div class="topbar">
+      <div>
+        <h1>Generator Motif Batik HILTTA (Lokal Offline)</h1>
+        <small>Uji prompt bebas secara langsung menggunakan GPU &amp; checkpoint lokal Anda</small>
       </div>
-      <div class="api-bar">
-        <input id="api-url-input" type="text" placeholder="URL API Colab (mis. https://xxxx.trycloudflare.com)">
-        <button id="connect-api-btn" type="button" class="btn btn-sogan btn-sm">Hubungkan API</button>
-        <span id="api-status-pill" class="status-pill offline"><span class="dot"></span>Mode Offline (Showcase Terverifikasi)</span>
-      </div>
+      <span id="gpu-pill" class="pill">Memuat status GPU...</span>
     </div>
-  </header>
 
-  <section class="metrics-strip">
-    <div class="container metrics-grid">
-      <div class="metric-chip">
-        <div class="lbl">Seleksi K-Margin (F1)</div>
-        <div class="val">91,9% &middot; 265/525 (50,5%)</div>
-      </div>
-      <div class="metric-chip">
-        <div class="lbl">Adaptasi Target (FID)</div>
-        <div class="val">223,55 (&Delta; -18,56)</div>
-      </div>
-      <div class="metric-chip">
-        <div class="lbl">Retensi Klasik (FID)</div>
-        <div class="val">214,82 (&Delta; -11,58)</div>
-      </div>
-      <div class="metric-chip">
-        <div class="lbl">CLIP 12 Prompt Jatim</div>
-        <div class="val">86,07% (MSE 0,0741)</div>
-      </div>
-      <div class="metric-chip">
-        <div class="lbl">Retensi Klasik Held-Out</div>
-        <div class="val">88,40% (Isen 86,07%)</div>
-      </div>
-    </div>
-  </section>
-
-  <nav class="tabs-nav">
-    <div class="container tabs-wrap">
-      <button type="button" class="tab-btn active" data-tab="tab-generator">1. Generator Deskriptif (Middleware)</button>
-      <button type="button" class="tab-btn" data-tab="tab-builder">2. Perakit Referensi 44 Motif</button>
-      <button type="button" class="tab-btn" data-tab="tab-jatim">3. Galeri 12 Prompt Jawa Timur</button>
-      <button type="button" class="tab-btn" data-tab="tab-klasik">4. Audit 12 Motif Klasik Held-Out</button>
-    </div>
-  </nav>
-
-  <main class="container">
-    <!-- TAB 1: GENERATOR DESKRIPTIF -->
-    <section id="tab-generator" class="tab-panel active">
-      <div class="two-col">
-        <div>
-          <div class="card">
-            <h2 class="card-title">Input Deskripsi Visual (<em>Zero-Origin Prompt</em>)</h2>
-            <p class="subnote">Tuliskan deskripsi objek, ornamen, dan warna batik dalam Bahasa Indonesia tanpa harus menyebut nama galeri atau kota asal. Pilih contoh preset di bawah untuk uji cepat:</p>
-
-            <div id="preset-chips" class="preset-chips"></div>
-
-            <label class="field-lbl" for="prompt-input">Deskripsi Motif Batik</label>
-            <textarea id="prompt-input" rows="3" placeholder="Contoh: helai daun monstera berlubang berpadu pilinan pakis perisai warna merah bata dan biru toska..."></textarea>
-
-            <div class="param-grid">
-              <div>
-                <div class="range-row"><span>CFG Scale</span><strong id="cfg-val">8,0</strong></div>
-                <input id="cfg-range" type="range" min="3.0" max="12.5" step="0.5" value="8.0">
-              </div>
-              <div>
-                <div class="range-row"><span>Langkah DDIM</span><strong id="steps-val">55</strong></div>
-                <input id="steps-range" type="range" min="20" max="80" step="5" value="55">
-              </div>
-              <div>
-                <label class="field-lbl" for="seed-input" style="margin-bottom:2px;">Seed Acak</label>
-                <div style="display:flex; gap:6px;">
-                  <input id="seed-input" type="number" value="631" min="1">
-                  <button id="rand-seed-btn" type="button" class="btn btn-sm" title="Acak seed">Acak</button>
-                </div>
-              </div>
-            </div>
-
-            <div style="margin-top:12px;">
-              <label class="field-lbl" for="neg-input">Negative Prompt (Anti-Collapse &amp; Flat 2D)</label>
-              <textarea id="neg-input" rows="2"></textarea>
-            </div>
-
-            <div style="margin-top:14px; display:flex; gap:10px; align-items:center;">
-              <button id="generate-btn" type="button" class="btn btn-primary" style="flex:1;">Hasilkan Motif Batik</button>
-            </div>
-
-            <div class="mw-box">
-              <strong>Pratinjau <em>Dynamic Semantic Prompt Middleware</em>:</strong>
-              <div style="margin-top:6px;">Token &amp; Kelas Terdeteksi:</div>
-              <div id="mw-tokens" class="token-row"></div>
-              <div>Palet Warna Diekstrak:</div>
-              <div id="mw-colors" class="token-row"></div>
-              <div>Prompt Terkompilasi ke Model Difusi:</div>
-              <code id="mw-compiled" class="compiled-code"></code>
-            </div>
-          </div>
+    <div class="grid">
+      <div class="card">
+        <label for="ckpt-select" style="margin-top:0;">Checkpoint Model (.pt di folder checkpoints/)</label>
+        <div style="display:flex; gap:8px;">
+          <select id="ckpt-select"></select>
+          <button id="ckpt-btn" type="button" style="padding:8px 12px; border-radius:7px; border:1px solid var(--border); background:#f5f0e6; font-weight:600; cursor:pointer;">Muat</button>
         </div>
 
-        <div>
-          <div class="card">
-            <div class="stage-toolbar">
-              <h2 class="card-title" style="margin:0;">Kanvas Hasil Generasi (512&times;512)</h2>
-              <div class="tile-modes" title="Simulasi pola kain berulang">
-                <button type="button" class="tile-btn active" data-tile="1">1&times;1 Tunggal</button>
-                <button type="button" class="tile-btn" data-tile="2">2&times;2 Kain</button>
-                <button type="button" class="tile-btn" data-tile="3">3&times;3 Kain</button>
-              </div>
-            </div>
+        <label for="prompt-input">Prompt Bebas (Bahasa Indonesia atau Inggris)</label>
+        <textarea id="prompt-input" rows="4" placeholder="Ketik prompt asal di sini, misal: motif bunga teratai dan kupu-kupu di atas ombak warna biru toska dan emas..."></textarea>
 
-            <div id="output-stage" class="image-stage">
-              <img id="output-img" src="assets/motifs/jatim/P01.png" alt="Hasil Generasi Batik HILTTA">
-            </div>
+        <label class="check-row">
+          <input id="mw-check" type="checkbox" checked>
+          <span>Gunakan <em>Semantic Middleware</em> otomatis (44 kelas batik &amp; warna)</span>
+        </label>
 
-            <div id="output-notice" class="notice-banner"></div>
-
-            <div class="meta-kv">
-              <div><span>Token Aktif</span><strong id="meta-tokens">wgsbtk + dykbtk</strong></div>
-              <div><span>Parameter</span><strong id="meta-params">CFG 8,0 | DDIM 55</strong></div>
-              <div><span>Status / Waktu</span><strong id="meta-time">—</strong></div>
-            </div>
-
-            <div style="margin-top:12px; display:flex; gap:10px;">
-              <a id="download-btn" href="assets/motifs/jatim/P01.png" download="batik_hiltta_ckpt8.png" class="btn btn-sogan" style="flex:1; text-decoration:none;">Unduh Citra PNG</a>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3 class="card-title" style="font-size:0.95rem;">Riwayat Generasi Sesi Ini</h3>
-            <div id="history-strip" class="history-strip">
-              <span class="subnote" style="margin:0;">Belum ada riwayat tambahan pada sesi ini.</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: PERAKIT REFERENSI 44 MOTIF -->
-    <section id="tab-builder" class="tab-panel">
-      <div class="card" style="max-width:860px; margin:0 auto;">
-        <h2 class="card-title">Perakit Referensi 44 Kelas Motif (24 Galeri Jawa Timur + 20 Klasik Nusantara)</h2>
-        <p class="subnote">Pilih motif tunggal atau kombinasi fusi dua motif dari katalog lengkap model <em>HILTTA Champion Checkpoint 8</em>. Token ortogonal dirakit otomatis sesuai konvensi pelatihan.</p>
-
-        <div style="display:flex; gap:18px; margin-bottom:14px;">
-          <label style="cursor:pointer; font-weight:600; font-size:0.9rem;">
-            <input type="radio" name="ref-mode" value="tunggal" checked> Motif Tunggal
-          </label>
-          <label style="cursor:pointer; font-weight:600; font-size:0.9rem;">
-            <input type="radio" name="ref-mode" value="fusi"> Fusi Dua Motif (Cross-Domain)
-          </label>
-        </div>
-
-        <div class="two-col" style="grid-template-columns:1fr 1fr; gap:14px;">
+        <div class="row-3">
           <div>
-            <label class="field-lbl" for="ref-motif-1">Pilih Motif Pertama</label>
-            <select id="ref-motif-1"></select>
+            <label for="res-select">Resolusi</label>
+            <select id="res-select">
+              <option value="384" selected>384 &times; 384 (Rekomendasi 4 GB VRAM)</option>
+              <option value="512">512 &times; 512 (Detail Penuh)</option>
+              <option value="256">256 &times; 256 (Sangat Cepat)</option>
+            </select>
           </div>
-          <div id="ref-motif-2-wrap" style="display:none;">
-            <label class="field-lbl" for="ref-motif-2">Pilih Motif Kedua (Paduan)</label>
-            <select id="ref-motif-2"></select>
+          <div>
+            <label for="steps-input">Langkah DDIM</label>
+            <input id="steps-input" type="number" value="35" min="15" max="80">
+          </div>
+          <div>
+            <label for="cfg-input">CFG Scale</label>
+            <input id="cfg-input" type="number" value="8.0" min="1.0" max="15.0" step="0.5">
           </div>
         </div>
 
-        <div style="margin-top:12px;">
-          <label class="field-lbl" for="ref-color">Aksen Palet Warna Dominan</label>
-          <select id="ref-color">
-            <option value="merah dan biru toska">Merah &amp; Biru Toska (Pesisiran Cerah)</option>
-            <option value="cokelat sogan hitam putih">Cokelat Sogan, Hitam &amp; Putih (Klasik Pakem)</option>
-            <option value="biru dongker dan emas">Biru Dongker &amp; Emas</option>
-            <option value="hijau zamrud dan magenta">Hijau Zamrud &amp; Magenta</option>
-            <option value="ungu lembayung dan marun latar putih">Ungu Lembayung &amp; Marun (Latar Putih Bersih)</option>
-          </select>
+        <label for="seed-input">Seed (Acak / Tetap)</label>
+        <div style="display:flex; gap:8px;">
+          <input id="seed-input" type="number" value="42">
+          <button id="rand-btn" type="button" style="padding:8px 12px; border-radius:7px; border:1px solid var(--border); background:#f5f0e6; cursor:pointer;">Acak</button>
         </div>
 
-        <div style="margin-top:14px;">
-          <label class="field-lbl">Token Ortogonal Terpilih</label>
-          <div id="ref-token-info" class="token-row"></div>
-          <label class="field-lbl" for="ref-assembled-prompt">Prompt Rakitan Siap Pakai</label>
-          <input id="ref-assembled-prompt" type="text">
-        </div>
-
-        <div style="margin-top:16px;">
-          <button id="ref-generate-btn" type="button" class="btn btn-primary" style="width:100%;">Kirim ke Generator &amp; Hasilkan Gambar</button>
-        </div>
+        <button id="gen-btn" type="button" class="btn">Generate Motif Batik</button>
       </div>
-    </section>
 
-    <!-- TAB 3: GALERI 12 PROMPT JATIM -->
-    <section id="tab-jatim" class="tab-panel">
-      <div class="card" style="margin-bottom:16px;">
-        <h2 class="card-title">Galeri 12 Generasi Batik Jawa Timur (<em>Zero-Origin Visual Prompts</em>)</h2>
-        <p class="subnote" style="margin:0;">Seluruh dua belas pola fusi dihasilkan menggunakan <em>Checkpoint 8</em> (&lambda; = 1,0, CFG = 8,0, DDIM 55 langkah) tanpa mencantumkan nama daerah asal. Rerata skor <strong>CLIP: 86,07%</strong> dan <strong>MSE Laten: 0,0741</strong>. Klik gambar untuk memperbesar.</p>
+      <div class="card">
+        <div id="stage" class="stage">Hasil generasi batik dari GPU lokal akan muncul di sini.</div>
+        <a id="dl-btn" class="btn btn-dl" href="#" download="batik_lokal.png" style="display:none;">Download Hasil (PNG)</a>
+        <div id="meta-box" class="meta"></div>
       </div>
-      <div id="jatim-gallery-grid" class="gallery-grid-3"></div>
-    </section>
-
-    <!-- TAB 4: AUDIT 12 MOTIF KLASIK -->
-    <section id="tab-klasik" class="tab-panel">
-      <div class="card" style="margin-bottom:16px;">
-        <h2 class="card-title">Audit Retensi &amp; Mitigasi <em>Catastrophic Forgetting</em> (12 Motif Klasik <em>Held-Out</em>)</h2>
-        <p class="subnote">Perbandingan langsung antara citra acuan <em>Ground Truth</em> dan hasil generasi <em>HILTTA Checkpoint 8</em>. Rerata <strong>Retensi Fitur: 88,40%</strong> (95% CI: 87,95%&ndash;88,83%) dan <strong>Retensi Isen-Isen Mikro: 86,07%</strong>.</p>
-        <div class="preset-chips" style="margin-bottom:0;">
-          <button type="button" class="chip active slice-filter-btn" data-slice="ALL">Semua Rumpun (12)</button>
-          <button type="button" class="chip slice-filter-btn" data-slice="Geometris Kisi & Lereng">Geometris Kisi &amp; Lereng (5)</button>
-          <button type="button" class="chip slice-filter-btn" data-slice="Figuratif & Flora Pesisir">Figuratif &amp; Flora Pesisir (5)</button>
-          <button type="button" class="chip slice-filter-btn" data-slice="Ikat Celup & Jelujur Resist">Ikat Celup &amp; Jelujur (2)</button>
-        </div>
-      </div>
-      <div id="klasik-pair-grid" class="pair-grid"></div>
-    </section>
-  </main>
-
-  <!-- LIGHTBOX MODAL -->
-  <div id="lightbox-modal" class="modal-backdrop">
-    <div class="modal-content">
-      <button id="lightbox-close" type="button" class="modal-close">&times;</button>
-      <h3 id="lightbox-title" class="card-title" style="padding-right:34px;"></h3>
-      <img id="lightbox-img" src="" alt="Pratinjau Zoom">
     </div>
   </div>
 
-  <footer>
-    <div class="container">
-      HILTTA-Batik Studio &middot; Skripsi Muhammad Makarim (NIM 225150207111122) &middot; Fakultas Ilmu Komputer Universitas Brawijaya
-    </div>
-  </footer>
+  <script>
+    const $ = (id) => document.getElementById(id);
 
-  <script src="js/catalog_data.js"></script>
-  <script src="js/app.js"></script>
+    async function refreshStatus() {
+      const res = await fetch("/status");
+      const s = await res.json();
+      $("gpu-pill").textContent = `${s.device_label} | ${s.active_checkpoint}`;
+      const sel = $("ckpt-select");
+      sel.innerHTML = "";
+      s.checkpoints.forEach((f) => {
+        const opt = document.createElement("option");
+        opt.value = f;
+        opt.textContent = f;
+        if (f === s.active_checkpoint) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      const baseOpt = document.createElement("option");
+      baseOpt.value = "__baseline__";
+      baseOpt.textContent = "Baseline DreamBooth (tanpa .pt)";
+      if (s.active_checkpoint.startsWith("Baseline")) baseOpt.selected = true;
+      sel.appendChild(baseOpt);
+    }
+
+    $("ckpt-btn").addEventListener("click", async () => {
+      $("ckpt-btn").disabled = true;
+      $("ckpt-btn").textContent = "Memuat...";
+      await fetch("/load_checkpoint", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ checkpoint: $("ckpt-select").value }),
+      });
+      await refreshStatus();
+      $("ckpt-btn").disabled = false;
+      $("ckpt-btn").textContent = "Muat";
+    });
+
+    $("rand-btn").addEventListener("click", () => {
+      $("seed-input").value = Math.floor(Math.random() * 99999) + 1;
+    });
+
+    $("gen-btn").addEventListener("click", async () => {
+      const prompt = $("prompt-input").value.trim();
+      if (!prompt) { alert("Silakan ketik prompt terlebih dahulu."); return; }
+
+      $("gen-btn").disabled = true;
+      $("gen-btn").textContent = "Sedang Memproses di GPU Lokal...";
+      $("stage").textContent = "Menjalankan inferensi difusi di GPU lokal... (mohon tunggu)";
+      $("dl-btn").style.display = "none";
+
+      try {
+        const res = await fetch("/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt,
+            use_middleware: $("mw-check").checked,
+            resolution: parseInt($("res-select").value, 10),
+            steps: parseInt($("steps-input").value, 10),
+            cfg_scale: parseFloat($("cfg-input").value),
+            seed: parseInt($("seed-input").value, 10),
+          }),
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+
+        const src = `data:image/png;base64,${d.image_base64}`;
+        $("stage").innerHTML = `<img src="${src}" alt="Hasil Generasi Batik">`;
+        $("dl-btn").href = src;
+        $("dl-btn").download = d.saved_file;
+        $("dl-btn").style.display = "block";
+        const tokens = (d.detected_motifs || []).map((m) => `${m.token} (${m.kelas})`).join(", ");
+        $("meta-box").innerHTML =
+          `<strong>Waktu:</strong> ${d.elapsed_sec} detik &middot; <strong>Tersimpan:</strong> <code>hasil_lokal/${d.saved_file}</code><br>` +
+          `<strong>Token:</strong> ${tokens}<br>` +
+          `<strong>Prompt terkompilasi:</strong> <code>${d.compiled_prompt}</code>`;
+      } catch (err) {
+        $("stage").textContent = `Gagal: ${err.message}`;
+      } finally {
+        $("gen-btn").disabled = false;
+        $("gen-btn").textContent = "Generate Motif Batik";
+      }
+    });
+
+    refreshStatus();
+  </script>
 </body>
 </html>

@@ -1,23 +1,17 @@
-# Demo HTML Generasi Batik HILTTA (Dual-Mode)
+# Generator Motif Batik HILTTA — Offline GPU Lokal
 
-Antarmuka web statis berbasis HTML5/CSS3/JavaScript murni untuk mendemonstrasikan generasi pola batik Jawa Timur dan audit retensi motif klasik Nusantara dari model **HILTTA Champion Checkpoint 8** ($\lambda = 1,0$, $\tau_g = 50\%$, `min_per_galeri = 9`, `CFG = 8,0`).
+Aplikasi sederhana untuk mencoba **prompt asal/bebas** menghasilkan motif batik langsung di komputer Anda memakai GPU lokal (**AMD Radeon RX 6500M via DirectML** atau NVIDIA CUDA) dan berkas *checkpoint* `.pt` lokal.
 
-## Dua Mode Operasi
+## Cara Menjalankan (100% Offline setelah Cache Awal)
 
-1. **Mode Offline (*Showcase & Wawancara Pakar*)**
-   - Buka `index.html` langsung di browser (tanpa server atau GPU lokal).
-   - Menampilkan pratinjau terverifikasi untuk 12 *prompt* fusi Jawa Timur (`P01–P12`, CLIP rerata `86,07%`) serta 12 pasangan *Ground Truth vs HILTTA* motif klasik *held-out* (`K01–K12`, retensi `88,40%`).
-2. **Mode Live (*Terhubung ke Google Colab GPU*)**
-   - Jalankan Sel 1–5 pada notebook `03_HILTTA_Generasi_dan_API_Demo.ipynb` di Google Colab.
-   - Salin URL HTTPS Cloudflare Quick Tunnel (`https://xxxx.trycloudflare.com`) yang muncul di log Colab, lalu tempel pada bilah **Hubungkan API** di bagian kanan atas halaman web.
-   - Halaman akan memanggil endpoint `GET /health`, `GET /catalog`, dan `POST /generate` secara langsung ke GPU Tesla T4.
+1. Pastikan *checkpoint* `.pt` hasil unduhan dari Google Drive berada di dalam folder `checkpoints/` (sudah tersedia `hiltta_checkpoint_lengkap_terbaru_4.pt`; jika Anda sudah melatih `hiltta_checkpoint_8_champion.pt` di Colab, cukup unduh dan taruh di folder `checkpoints/`).
+2. *(Hanya jika komponen VAE/Text Encoder belum ada di cache lokal)* Jalankan sekali saat tersambung internet:
+   ```bat
+   .venv_directml\Scripts\python.exe CACHE_MODEL_PERTAMA_KALI.py
+   ```
+3. Klik ganda **`JALANKAN_LOKAL.bat`** -> browser terbuka otomatis di `http://127.0.0.1:8000` (berjalan penuh secara lokal tanpa internet).
+4. Ketik prompt bebas apa saja, klik **Generate Motif Batik**, dan hasilnya otomatis tersimpan di folder `hasil_lokal/` sekaligus bisa diunduh lewat tombol **Download Hasil (PNG)**.
 
-## Struktur Berkas
-- `index.html` — Antarmuka utama 4 tab (*Generator Deskriptif*, *Perakit Referensi 44 Motif*, *Galeri 12 Prompt Jatim*, *Audit 12 Motif Klasik*)
-- `css/style.css` — Tata letak responsif bernuansa batik (indigo, sogan, krem)
-- `js/catalog_data.js` — Kamus 44 kelas kanonikal, *middleware* kata kunci/warna, & data metrik terverifikasi
-- `js/app.js` — Logika *Dual-Mode* API + simulator pratinjau kain seamless `2×2` & `3×3`
-- `assets/motifs/` — Citra satuan PNG hasil *Checkpoint 8*
-
----
-Muhammad Makarim (225150207111122) · Fakultas Ilmu Komputer Universitas Brawijaya
+## Catatan untuk GPU 4 GB VRAM (AMD Radeon RX 6500M)
+- Menggunakan `torch-directml` (`Python 3.12`) dengan mode `float16` pada U-Net/CLIP, `float32` pada VAE (menghindari *NaN* hitam pada DirectML), serta `attention_slicing("max")` dan `vae_slicing()` agar aman di batas 4 GB VRAM.
+- Resolusi bawaan **`384 × 384`** disarankan untuk generasi cepat dan stabil; opsi **`512 × 512`** tetap tersedia untuk detail maksimal.
