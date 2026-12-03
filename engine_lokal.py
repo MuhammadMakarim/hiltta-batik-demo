@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""server_lokal.py — Server Generasi Motif Batik Offline berbasis GPU Lokal
-Mendukung: NVIDIA CUDA, AMD/Intel GPU via DirectML (mis. Radeon RX 6500M 4 GB), serta fallback CPU.
+"""engine_lokal.py — Mesin Generasi Motif Batik Offline berbasis GPU Lokal
+Mendukung NVIDIA CUDA, AMD/Intel GPU via DirectML (mis. Radeon RX 6500M 4 GB), serta fallback CPU.
 """
 
-import base64
 import gc
 import io
 import json
@@ -11,21 +10,16 @@ import os
 import struct
 import threading
 import time
-import webbrowser
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import torch
 from diffusers import AutoencoderKL, DDIMScheduler, UNet2DConditionModel
 from diffusers.models.attention_processor import SlicedAttnProcessor
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
 from huggingface_hub import snapshot_download
 from PIL import Image
-from pydantic import BaseModel
-from transformers import CLIPTextModel, CLIPTokenizer
-import uvicorn
+from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CKPT_DIR = os.path.join(BASE_DIR, "checkpoints")
@@ -175,7 +169,6 @@ def dynamic_prompt_middleware(teks_user: str):
         warna = ["vibrant traditional batik palette", "high contrast"]
 
     if not terdeteksi:
-        # Prompt benar-benar acak/asal di luar 44 kamus: tetap arahkan dengan token jangkar lembut + teks asli
         prompt_en = (
             f"a traditional Indonesian batik pattern featuring {teks_user}, "
             f"{', '.join(warna)}, bold clean outlines, flat 2d textile art, high contrast, seamless motif"
@@ -203,22 +196,22 @@ def dynamic_prompt_middleware(teks_user: str):
 
 
 # ----------------------------------------------------------------------------
-# Deteksi GPU Lokal (CUDA / DirectML AMD Radeon / CPU) & Loader Offline-First
+# Deteksi GPU Lokal & Loader Streaming Non-Mmap (Hemat RAM / Pagefile Windows)
 # ----------------------------------------------------------------------------
 def deteksi_akselerator():
     if torch.cuda.is_available():
-        return torch.device("cuda"), torch.float16, f"NVIDIA CUDA ({torch.cuda.get_device_name(0)})", "cuda"
+        return torch.device("cuda"), torch.float16, f"NVIDIA CUDA ({torch.cuda.get_device_name(0).strip()})", "cuda"
     try:
         import torch_directml  # type: ignore
         if torch_directml.is_available():
             cnt = torch_directml.device_count()
             best_idx = 0
             for idx in range(cnt):
-                nm = torch_directml.device_name(idx)
+                nm = torch_directml.device_name(idx).replace("\x00", "").strip()
                 if any(tag in nm.upper() for tag in ("RX ", "RTX", "GTX", "ARC", "VEGA", "RADEON PRO")):
                     best_idx = idx
                     break
-            nama = torch_directml.device_name(best_idx).strip()
+            nama = torch_directml.device_name(best_idx).replace("\x00", "").strip()
             return torch_directml.device(best_idx), torch.float16, f"GPU DirectML ({nama})", "directml"
     except Exception:
         pass
@@ -229,23 +222,26 @@ def from_pretrained_offline_first(cls, repo_id: str, **kwargs):
     try:
         return cls.from_pretrained(repo_id, local_files_only=True, **kwargs)
     except Exception:
-        print(f">> Cache lokal '{repo_id}' belum lengkap; mengunduh sekali ke cache HF lokal...")
         return cls.from_pretrained(repo_id, local_files_only=False, **kwargs)
 
 
 def list_checkpoints():
-    files = sorted([f for f in os.listdir(CKPT_DIR) if f.endswith(".pt")])
-    return files
+    return sorted([f for f in os.listdir(CKPT_DIR) if f.endswith(".pt")])
 
 
 DEVICE_OBJ, DTYPE_MAIN, DEVICE_LABEL, BACKEND_TYPE = deteksi_akselerator()
 INFER_LOCK = threading.Lock()
-ENGINE: Optional[dict] = None
-ACTIVE_CKPT: str = ""
+
+
+def _snapshot_offline_first(repo_id: str, allow_patterns: list[str]) -> str:
+    try:
+        return snapshot_download(repo_id, allow_patterns=allow_patterns, local_files_only=True)
+    except Exception:
+        return snapshot_download(repo_id, allow_patterns=allow_patterns, local_files_only=False)
 
 
 def _stream_safetensors_no_mmap(module: torch.nn.Module, st_path: str, target_dtype: torch.dtype):
-    """Baca file .safetensors per tensor memakai I/O standar (tanpa mmap) agar bebas os error 1455."""
+    """Baca berkas .safetensors per tensor memakai I/O standar (tanpa mmap) agar bebas os error 1455."""
     np_dtypes = {
         "F32": np.float32,
         "F16": np.float16,
@@ -278,13 +274,7 @@ def _stream_safetensors_no_mmap(module: torch.nn.Module, st_path: str, target_dt
 
 
 def _load_unet_streaming(repo_id: str, dtype: torch.dtype) -> UNet2DConditionModel:
-    """Bangun U-Net langsung di `dtype` target lalu stream tensor tanpa mmap agar hemat RAM & pagefile."""
-    try:
-        unet_dir = snapshot_download(repo_id, allow_patterns=["unet/*"], local_files_only=True)
-    except Exception:
-        print(f">> Mengunduh bobot UNet '{repo_id}' ke cache lokal (sekali saja)...")
-        unet_dir = snapshot_download(repo_id, allow_patterns=["unet/*"], local_files_only=False)
-
+    unet_dir = _snapshot_offline_first(repo_id, ["unet/*"])
     unet_sub = os.path.join(unet_dir, "unet")
     cfg = UNet2DConditionModel.load_config(unet_sub, local_files_only=True)
     prev_dtype = torch.get_default_dtype()
@@ -303,12 +293,7 @@ def _load_unet_streaming(repo_id: str, dtype: torch.dtype) -> UNet2DConditionMod
 
 
 def _load_vae_streaming(repo_id: str) -> AutoencoderKL:
-    """Muat VAE float32 pada CPU tanpa mmap (mencegah os error 1455 dan DirectML NaN/OOM)."""
-    try:
-        vae_dir = snapshot_download(repo_id, allow_patterns=["vae/*"], local_files_only=True)
-    except Exception:
-        vae_dir = snapshot_download(repo_id, allow_patterns=["vae/*"], local_files_only=False)
-
+    vae_dir = _snapshot_offline_first(repo_id, ["vae/*"])
     vae_sub = os.path.join(vae_dir, "vae")
     cfg = AutoencoderKL.load_config(vae_sub, local_files_only=True)
     vae = AutoencoderKL.from_config(cfg)
@@ -322,109 +307,124 @@ def _load_vae_streaming(repo_id: str) -> AutoencoderKL:
     return vae
 
 
-def muat_pipeline(ckpt_filename: Optional[str] = None):
-    global ENGINE, ACTIVE_CKPT
-    available = list_checkpoints()
-    if ckpt_filename is None and available:
-        ckpt_filename = available[0]
+def _load_clip_no_mmap(repo_id: str) -> tuple[CLIPTextModel, CLIPTokenizer]:
+    te_dir = _snapshot_offline_first(repo_id, ["text_encoder/*", "tokenizer/*"])
+    te_sub = os.path.join(te_dir, "text_encoder")
+    clip_cfg = CLIPTextConfig.from_pretrained(te_sub, local_files_only=True)
 
-    if ENGINE is not None:
-        ENGINE.clear()
-        ENGINE = None
+    prev_dt = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        te = CLIPTextModel(clip_cfg)
+    finally:
+        torch.set_default_dtype(prev_dt)
+
+    bin_path = os.path.join(te_sub, "pytorch_model.bin")
+    st_path = os.path.join(te_sub, "model.safetensors")
+    if os.path.exists(bin_path):
+        with open(bin_path, "rb") as f:
+            te_sd = torch.load(f, map_location="cpu", weights_only=False)
+        dst = te.state_dict()
+        for k in list(te_sd.keys()):
+            v = te_sd.pop(k)
+            if k in dst:
+                if v.is_floating_point():
+                    v = v.half()
+                dst[k].copy_(v)
+            del v
+        del te_sd
         gc.collect()
+    elif os.path.exists(st_path):
+        _stream_safetensors_no_mmap(te, st_path, torch.float16)
+    else:
+        te = CLIPTextModel.from_pretrained(repo_id, subfolder="text_encoder", low_cpu_mem_usage=False)
 
-    print(f">> Memuat U-Net ke {DEVICE_LABEL} (dtype={DTYPE_MAIN}); CLIP & VAE di CPU (aman 4 GB VRAM)...")
+    te = te.float().eval()
+    tok = CLIPTokenizer.from_pretrained(os.path.join(te_dir, "tokenizer"), local_files_only=True)
+    return te, tok
+
+
+def init_engine(initial_ckpt: Optional[str] = None) -> dict:
+    available = list_checkpoints()
+    if initial_ckpt is None and available:
+        initial_ckpt = available[0]
+
     unet = _load_unet_streaming(DB_REPO, DTYPE_MAIN)
+    baseline_attn2 = {k: v.detach().cpu().clone() for k, v in unet.named_parameters() if "attn2" in k}
 
     loaded_name = "Baseline (DreamBooth murni)"
-    if ckpt_filename and ckpt_filename != "__baseline__":
-        ckpt_path = os.path.join(CKPT_DIR, ckpt_filename)
+    if initial_ckpt and initial_ckpt != "__baseline__":
+        ckpt_path = os.path.join(CKPT_DIR, initial_ckpt)
         if not os.path.exists(ckpt_path):
             raise FileNotFoundError(f"Checkpoint tidak ditemukan: {ckpt_path}")
-        ckpt_raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        with open(ckpt_path, "rb") as f:
+            ckpt_raw = torch.load(f, map_location="cpu", weights_only=False)
         w_dict = ckpt_raw.get("weights", ckpt_raw) if isinstance(ckpt_raw, dict) else ckpt_raw
-        missing, unexpected = unet.load_state_dict(w_dict, strict=False)
-        loaded_name = ckpt_filename
+        unet.load_state_dict(w_dict, strict=False)
+        loaded_name = initial_ckpt
         del ckpt_raw, w_dict
         gc.collect()
-        print(f"[OK] Bobot dimuat: {ckpt_filename} (missing={len(missing)}, unexpected={len(unexpected)})")
 
     unet.set_attn_processor(SlicedAttnProcessor(slice_size=1))
     for m in unet.modules():
         if hasattr(m, "set_chunk_feed_forward"):
             m.set_chunk_feed_forward(chunk_size=4, dim=1)
     unet.eval()
-    unet = unet.to(DEVICE_OBJ, dtype=DTYPE_MAIN)
 
-    text_encoder = from_pretrained_offline_first(CLIPTextModel, DB_REPO, subfolder="text_encoder", low_cpu_mem_usage=False)
-    text_encoder.eval()
-    tokenizer = from_pretrained_offline_first(CLIPTokenizer, DB_REPO, subfolder="tokenizer")
+    # Pindahkan per blok agar puncak commit memory tetap rendah pada Windows 4 GB DirectML.
+    for child in unet.children():
+        child.to(DEVICE_OBJ, dtype=DTYPE_MAIN)
+        gc.collect()
+
+    text_encoder, tokenizer = _load_clip_no_mmap(DB_REPO)
     vae = _load_vae_streaming(BASE_REPO)
     scheduler = from_pretrained_offline_first(DDIMScheduler, BASE_REPO, subfolder="scheduler")
+    gc.collect()
 
-    ENGINE = {
+    return {
         "unet": unet,
         "text_encoder": text_encoder,
         "tokenizer": tokenizer,
         "vae": vae,
         "scheduler": scheduler,
-    }
-    ACTIVE_CKPT = loaded_name
-    gc.collect()
-    print(f"[READY] Generator siap offline | Perangkat: {DEVICE_LABEL} | Checkpoint: {ACTIVE_CKPT}")
-
-
-# ----------------------------------------------------------------------------
-# FastAPI App
-# ----------------------------------------------------------------------------
-app = FastAPI(title="HILTTA Batik Local Offline Generator")
-
-
-class GenerateReq(BaseModel):
-    prompt: str
-    use_middleware: bool = True
-    resolution: int = 384
-    steps: int = 28
-    cfg_scale: float = 8.0
-    seed: int = 42
-    negative_prompt: str = NEGATIVE_PROMPT_CLEAN
-
-
-class CheckpointReq(BaseModel):
-    checkpoint: str
-
-
-@app.on_event("startup")
-def on_startup():
-    muat_pipeline()
-    if os.environ.get("OPEN_BROWSER") == "1":
-        threading.Timer(1.0, lambda: webbrowser.open("http://127.0.0.1:8000")).start()
-
-
-@app.get("/")
-def serve_index():
-    return FileResponse(os.path.join(BASE_DIR, "index.html"))
-
-
-@app.get("/status")
-def get_status():
-    return {
+        "baseline_attn2": baseline_attn2,
+        "active_ckpt": loaded_name,
         "device_label": DEVICE_LABEL,
         "backend": BACKEND_TYPE,
-        "active_checkpoint": ACTIVE_CKPT,
-        "checkpoints": list_checkpoints(),
-        "ready": ENGINE is not None,
     }
 
 
-@app.post("/load_checkpoint")
-def load_checkpoint(req: CheckpointReq):
-    with INFER_LOCK:
-        try:
-            muat_pipeline(req.checkpoint)
-            return {"status": "ok", "active_checkpoint": ACTIVE_CKPT}
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+def switch_checkpoint_inplace(engine: dict, ckpt_filename: str) -> str:
+    """Ganti bobot attn2 langsung di VRAM tanpa memuat ulang U-Net/CLIP/VAE."""
+    target_label = "Baseline (DreamBooth murni)" if ckpt_filename == "__baseline__" else ckpt_filename
+    if engine.get("active_ckpt") == target_label:
+        return target_label
+
+    unet = engine["unet"]
+    baseline_attn2 = engine["baseline_attn2"]
+
+    with INFER_LOCK, torch.no_grad():
+        params = dict(unet.named_parameters())
+        for k, v in baseline_attn2.items():
+            if k in params:
+                params[k].copy_(v.to(device=DEVICE_OBJ, dtype=DTYPE_MAIN))
+
+        if ckpt_filename != "__baseline__":
+            ckpt_path = os.path.join(CKPT_DIR, ckpt_filename)
+            if not os.path.exists(ckpt_path):
+                raise FileNotFoundError(f"Checkpoint tidak ditemukan: {ckpt_path}")
+            with open(ckpt_path, "rb") as f:
+                ckpt_raw = torch.load(f, map_location="cpu", weights_only=False)
+            w_dict = ckpt_raw.get("weights", ckpt_raw) if isinstance(ckpt_raw, dict) else ckpt_raw
+            for k, v in w_dict.items():
+                if k in params:
+                    params[k].copy_(v.to(device=DEVICE_OBJ, dtype=DTYPE_MAIN))
+            del ckpt_raw, w_dict
+            gc.collect()
+
+        engine["active_ckpt"] = target_label
+
+    return target_label
 
 
 def _encode_text_cpu(tokenizer: CLIPTokenizer, text_encoder: CLIPTextModel, text: str) -> torch.Tensor:
@@ -438,40 +438,49 @@ def _encode_text_cpu(tokenizer: CLIPTokenizer, text_encoder: CLIPTextModel, text
     return text_encoder(inputs.input_ids)[0]
 
 
-@app.post("/generate")
-def generate_motif(req: GenerateReq):
-    if ENGINE is None:
-        raise HTTPException(status_code=503, detail="Pipeline belum siap.")
-
-    if req.use_middleware:
-        compiled_prompt, motifs, colors = dynamic_prompt_middleware(req.prompt)
+def generate_batik(
+    engine: dict,
+    prompt: str,
+    use_middleware: bool = True,
+    resolution: int = 384,
+    steps: int = 28,
+    cfg_scale: float = 8.0,
+    seed: int = 42,
+    negative_prompt: str = NEGATIVE_PROMPT_CLEAN,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+) -> dict:
+    if use_middleware:
+        compiled_prompt, motifs, _colors = dynamic_prompt_middleware(prompt)
     else:
-        compiled_prompt = req.prompt.strip()
-        motifs, colors = [{"kelas": "prompt-mentah", "token": "direct"}], []
+        compiled_prompt = prompt.strip()
+        motifs = [{"kelas": "prompt-mentah", "token": "direct"}]
 
-    res = int(req.resolution)
+    res = int(resolution)
     if res not in (256, 384, 512):
         res = 384
 
     t0 = time.time()
-    unet = ENGINE["unet"]
-    tokenizer = ENGINE["tokenizer"]
-    text_encoder = ENGINE["text_encoder"]
-    vae = ENGINE["vae"]
-    scheduler = ENGINE["scheduler"]
+    unet = engine["unet"]
+    tokenizer = engine["tokenizer"]
+    text_encoder = engine["text_encoder"]
+    vae = engine["vae"]
+    scheduler = engine["scheduler"]
 
     with INFER_LOCK, torch.no_grad():
         cond_emb = _encode_text_cpu(tokenizer, text_encoder, compiled_prompt).to(DEVICE_OBJ, dtype=DTYPE_MAIN)
-        uncond_emb = _encode_text_cpu(tokenizer, text_encoder, req.negative_prompt).to(DEVICE_OBJ, dtype=DTYPE_MAIN)
+        uncond_emb = _encode_text_cpu(tokenizer, text_encoder, negative_prompt).to(DEVICE_OBJ, dtype=DTYPE_MAIN)
 
-        gnr = torch.Generator(device="cpu").manual_seed(int(req.seed))
+        gnr = torch.Generator(device="cpu").manual_seed(int(seed))
         latents_cpu = torch.randn((1, 4, res // 8, res // 8), generator=gnr, device="cpu", dtype=torch.float32)
-        scheduler.set_timesteps(int(req.steps))
+        scheduler.set_timesteps(int(steps))
         latents_cpu = latents_cpu * scheduler.init_noise_sigma
 
-        guidance = float(req.cfg_scale)
+        timesteps = scheduler.timesteps
+        total_steps = len(timesteps)
+        guidance = float(cfg_scale)
+
         try:
-            for t in scheduler.timesteps:
+            for idx, t in enumerate(timesteps):
                 latent_scaled = scheduler.scale_model_input(latents_cpu, t).to(DEVICE_OBJ, dtype=DTYPE_MAIN)
                 t_dev = t.to(DEVICE_OBJ)
                 out_u = unet(latent_scaled, t_dev, encoder_hidden_states=uncond_emb, return_dict=False)[0]
@@ -480,15 +489,19 @@ def generate_motif(req: GenerateReq):
                 out_c = unet(latent_scaled, t_dev, encoder_hidden_states=cond_emb, return_dict=False)[0]
                 eps_cond = out_c.cpu().float()
                 del out_c, latent_scaled, t_dev
+
                 eps = eps_uncond + guidance * (eps_cond - eps_uncond)
                 latents_cpu = scheduler.step(eps, t, latents_cpu, return_dict=False)[0]
+                if progress_cb is not None:
+                    progress_cb(idx + 1, total_steps, time.time() - t0)
         except RuntimeError as e:
-            raise HTTPException(
-                status_code=400,
-                detail="VRAM GPU 4 GB penuh pada resolusi ini. Silakan gunakan resolusi 384x384 atau 256x256 (512x512 membutuhkan GPU >= 6 GB VRAM).",
+            raise ValueError(
+                "VRAM GPU 4 GB tidak mencukupi untuk resolusi ini. "
+                "Silakan pilih 384×384 atau 256×256 (512×512 membutuhkan GPU >= 6 GB VRAM)."
             ) from e
         finally:
             del cond_emb, uncond_emb
+            gc.collect()
 
         latents_scaled = latents_cpu / vae.config.scaling_factor
         decoded = vae.decode(latents_scaled, return_dict=False)[0]
@@ -497,29 +510,22 @@ def generate_motif(req: GenerateReq):
 
     elapsed = round(time.time() - t0, 2)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    fname = f"batik_{stamp}_s{req.seed}_{res}px.png"
+    fname = f"batik_{stamp}_s{seed}_{res}px.png"
     out_path = os.path.join(OUT_DIR, fname)
     img.save(out_path)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    png_bytes = buf.getvalue()
 
     return {
         "status": "ok",
-        "image_base64": b64,
+        "png_bytes": png_bytes,
         "saved_file": fname,
+        "out_path": out_path,
         "compiled_prompt": compiled_prompt,
         "detected_motifs": motifs,
         "elapsed_sec": elapsed,
-        "checkpoint": ACTIVE_CKPT,
-        "device": DEVICE_LABEL,
+        "checkpoint": engine["active_ckpt"],
+        "device": engine["device_label"],
     }
-
-
-if __name__ == "__main__":
-    print("\n============================================================")
-    print("  HILTTA Batik Local Generator")
-    print("  Buka browser ke: http://127.0.0.1:8000")
-    print("============================================================\n")
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
