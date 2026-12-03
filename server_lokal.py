@@ -8,16 +8,21 @@ import gc
 import io
 import json
 import os
+import struct
 import threading
 import time
+import webbrowser
 from datetime import datetime
 from typing import Optional
 
+import numpy as np
 import torch
-from diffusers import AutoencoderKL, DDIMScheduler, StableDiffusionPipeline, UNet2DConditionModel
+from diffusers import AutoencoderKL, DDIMScheduler, UNet2DConditionModel
+from diffusers.models.attention_processor import SlicedAttnProcessor
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
-from huggingface_hub import hf_hub_download
+from huggingface_hub import snapshot_download
+from PIL import Image
 from pydantic import BaseModel
 from transformers import CLIPTextModel, CLIPTokenizer
 import uvicorn
@@ -235,18 +240,101 @@ def list_checkpoints():
 
 DEVICE_OBJ, DTYPE_MAIN, DEVICE_LABEL, BACKEND_TYPE = deteksi_akselerator()
 INFER_LOCK = threading.Lock()
-PIPE: Optional[StableDiffusionPipeline] = None
+ENGINE: Optional[dict] = None
 ACTIVE_CKPT: str = ""
 
 
+def _stream_safetensors_no_mmap(module: torch.nn.Module, st_path: str, target_dtype: torch.dtype):
+    """Baca file .safetensors per tensor memakai I/O standar (tanpa mmap) agar bebas os error 1455."""
+    np_dtypes = {
+        "F32": np.float32,
+        "F16": np.float16,
+        "I64": np.int64,
+        "I32": np.int32,
+        "U8": np.uint8,
+    }
+    sd = module.state_dict()
+    with open(st_path, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len).decode("utf-8"))
+        data_base = 8 + header_len
+        for k, meta in header.items():
+            if k == "__metadata__" or k not in sd:
+                continue
+            start, end = meta["data_offsets"]
+            f.seek(data_base + start)
+            raw = f.read(end - start)
+            st_dt = meta["dtype"]
+            shape = tuple(meta["shape"])
+            if st_dt == "BF16":
+                u16 = np.frombuffer(raw, dtype=np.uint16).reshape(shape).copy()
+                ten = torch.from_numpy(u16).view(torch.bfloat16)
+            else:
+                arr = np.frombuffer(raw, dtype=np_dtypes[st_dt]).reshape(shape).copy()
+                ten = torch.from_numpy(arr)
+            if ten.is_floating_point():
+                ten = ten.to(dtype=target_dtype)
+            sd[k].copy_(ten)
+
+
+def _load_unet_streaming(repo_id: str, dtype: torch.dtype) -> UNet2DConditionModel:
+    """Bangun U-Net langsung di `dtype` target lalu stream tensor tanpa mmap agar hemat RAM & pagefile."""
+    try:
+        unet_dir = snapshot_download(repo_id, allow_patterns=["unet/*"], local_files_only=True)
+    except Exception:
+        print(f">> Mengunduh bobot UNet '{repo_id}' ke cache lokal (sekali saja)...")
+        unet_dir = snapshot_download(repo_id, allow_patterns=["unet/*"], local_files_only=False)
+
+    unet_sub = os.path.join(unet_dir, "unet")
+    cfg = UNet2DConditionModel.load_config(unet_sub, local_files_only=True)
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        unet = UNet2DConditionModel.from_config(cfg)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    st_path = os.path.join(unet_sub, "diffusion_pytorch_model.safetensors")
+    if os.path.exists(st_path):
+        _stream_safetensors_no_mmap(unet, st_path, dtype)
+    else:
+        return UNet2DConditionModel.from_pretrained(repo_id, subfolder="unet", torch_dtype=dtype, low_cpu_mem_usage=False)
+    return unet
+
+
+def _load_vae_streaming(repo_id: str) -> AutoencoderKL:
+    """Muat VAE float32 pada CPU tanpa mmap (mencegah os error 1455 dan DirectML NaN/OOM)."""
+    try:
+        vae_dir = snapshot_download(repo_id, allow_patterns=["vae/*"], local_files_only=True)
+    except Exception:
+        vae_dir = snapshot_download(repo_id, allow_patterns=["vae/*"], local_files_only=False)
+
+    vae_sub = os.path.join(vae_dir, "vae")
+    cfg = AutoencoderKL.load_config(vae_sub, local_files_only=True)
+    vae = AutoencoderKL.from_config(cfg)
+    st_path = os.path.join(vae_sub, "diffusion_pytorch_model.safetensors")
+    if os.path.exists(st_path):
+        _stream_safetensors_no_mmap(vae, st_path, torch.float32)
+    else:
+        return AutoencoderKL.from_pretrained(repo_id, subfolder="vae", low_cpu_mem_usage=False)
+    vae.enable_slicing()
+    vae.eval()
+    return vae
+
+
 def muat_pipeline(ckpt_filename: Optional[str] = None):
-    global PIPE, ACTIVE_CKPT
+    global ENGINE, ACTIVE_CKPT
     available = list_checkpoints()
     if ckpt_filename is None and available:
         ckpt_filename = available[0]
 
-    print(f">> Memuat pipeline pada {DEVICE_LABEL} (dtype={DTYPE_MAIN})...")
-    unet = from_pretrained_offline_first(UNet2DConditionModel, DB_REPO, subfolder="unet")
+    if ENGINE is not None:
+        ENGINE.clear()
+        ENGINE = None
+        gc.collect()
+
+    print(f">> Memuat U-Net ke {DEVICE_LABEL} (dtype={DTYPE_MAIN}); CLIP & VAE di CPU (aman 4 GB VRAM)...")
+    unet = _load_unet_streaming(DB_REPO, DTYPE_MAIN)
 
     loaded_name = "Baseline (DreamBooth murni)"
     if ckpt_filename and ckpt_filename != "__baseline__":
@@ -257,28 +345,30 @@ def muat_pipeline(ckpt_filename: Optional[str] = None):
         w_dict = ckpt_raw.get("weights", ckpt_raw) if isinstance(ckpt_raw, dict) else ckpt_raw
         missing, unexpected = unet.load_state_dict(w_dict, strict=False)
         loaded_name = ckpt_filename
+        del ckpt_raw, w_dict
+        gc.collect()
         print(f"[OK] Bobot dimuat: {ckpt_filename} (missing={len(missing)}, unexpected={len(unexpected)})")
 
-    text_encoder = from_pretrained_offline_first(CLIPTextModel, DB_REPO, subfolder="text_encoder")
+    unet.set_attn_processor(SlicedAttnProcessor(slice_size=1))
+    for m in unet.modules():
+        if hasattr(m, "set_chunk_feed_forward"):
+            m.set_chunk_feed_forward(chunk_size=4, dim=1)
+    unet.eval()
+    unet = unet.to(DEVICE_OBJ, dtype=DTYPE_MAIN)
+
+    text_encoder = from_pretrained_offline_first(CLIPTextModel, DB_REPO, subfolder="text_encoder", low_cpu_mem_usage=False)
+    text_encoder.eval()
     tokenizer = from_pretrained_offline_first(CLIPTokenizer, DB_REPO, subfolder="tokenizer")
-    vae = from_pretrained_offline_first(AutoencoderKL, BASE_REPO, subfolder="vae")
+    vae = _load_vae_streaming(BASE_REPO)
     scheduler = from_pretrained_offline_first(DDIMScheduler, BASE_REPO, subfolder="scheduler")
 
-    # Optimasi VRAM untuk GPU 4 GB (RX 6500M): U-Net & CLIP fp16, VAE float32 agar bebas NaN pada DirectML
-    unet = unet.to(DEVICE_OBJ, dtype=DTYPE_MAIN)
-    text_encoder = text_encoder.to(DEVICE_OBJ, dtype=DTYPE_MAIN)
-    vae_dtype = torch.float32 if BACKEND_TYPE == "directml" else DTYPE_MAIN
-    vae = vae.to(DEVICE_OBJ, dtype=vae_dtype)
-
-    pipe = StableDiffusionPipeline(
-        unet=unet, vae=vae, text_encoder=text_encoder, tokenizer=tokenizer,
-        scheduler=scheduler, safety_checker=None, feature_extractor=None, requires_safety_checker=False,
-    )
-    pipe.enable_attention_slicing("max")
-    pipe.enable_vae_slicing()
-    pipe.unet.eval()
-
-    PIPE = pipe
+    ENGINE = {
+        "unet": unet,
+        "text_encoder": text_encoder,
+        "tokenizer": tokenizer,
+        "vae": vae,
+        "scheduler": scheduler,
+    }
     ACTIVE_CKPT = loaded_name
     gc.collect()
     print(f"[READY] Generator siap offline | Perangkat: {DEVICE_LABEL} | Checkpoint: {ACTIVE_CKPT}")
@@ -294,7 +384,7 @@ class GenerateReq(BaseModel):
     prompt: str
     use_middleware: bool = True
     resolution: int = 384
-    steps: int = 35
+    steps: int = 28
     cfg_scale: float = 8.0
     seed: int = 42
     negative_prompt: str = NEGATIVE_PROMPT_CLEAN
@@ -307,6 +397,8 @@ class CheckpointReq(BaseModel):
 @app.on_event("startup")
 def on_startup():
     muat_pipeline()
+    if os.environ.get("OPEN_BROWSER") == "1":
+        threading.Timer(1.0, lambda: webbrowser.open("http://127.0.0.1:8000")).start()
 
 
 @app.get("/")
@@ -321,7 +413,7 @@ def get_status():
         "backend": BACKEND_TYPE,
         "active_checkpoint": ACTIVE_CKPT,
         "checkpoints": list_checkpoints(),
-        "ready": PIPE is not None,
+        "ready": ENGINE is not None,
     }
 
 
@@ -335,9 +427,20 @@ def load_checkpoint(req: CheckpointReq):
             raise HTTPException(status_code=400, detail=str(e))
 
 
+def _encode_text_cpu(tokenizer: CLIPTokenizer, text_encoder: CLIPTextModel, text: str) -> torch.Tensor:
+    inputs = tokenizer(
+        text,
+        padding="max_length",
+        max_length=tokenizer.model_max_length,
+        truncation=True,
+        return_tensors="pt",
+    )
+    return text_encoder(inputs.input_ids)[0]
+
+
 @app.post("/generate")
 def generate_motif(req: GenerateReq):
-    if PIPE is None:
+    if ENGINE is None:
         raise HTTPException(status_code=503, detail="Pipeline belum siap.")
 
     if req.use_middleware:
@@ -350,38 +453,47 @@ def generate_motif(req: GenerateReq):
     if res not in (256, 384, 512):
         res = 384
 
-    # DirectML tidak mendukung Generator pada device DirectML secara langsung -> gunakan CPU generator
-    gen_dev = "cuda" if BACKEND_TYPE == "cuda" else "cpu"
     t0 = time.time()
+    unet = ENGINE["unet"]
+    tokenizer = ENGINE["tokenizer"]
+    text_encoder = ENGINE["text_encoder"]
+    vae = ENGINE["vae"]
+    scheduler = ENGINE["scheduler"]
 
-    with INFER_LOCK:
-        gnr = torch.Generator(device=gen_dev).manual_seed(int(req.seed))
-        with torch.no_grad():
-            # Untuk VAE float32 pada DirectML fp16, konversi latent dilakukan aman lewat decode custom jika perlu
-            if BACKEND_TYPE == "directml":
-                latents = PIPE(
-                    prompt=compiled_prompt,
-                    negative_prompt=req.negative_prompt,
-                    num_inference_steps=int(req.steps),
-                    guidance_scale=float(req.cfg_scale),
-                    width=res,
-                    height=res,
-                    generator=gnr,
-                    output_type="latent",
-                ).images
-                latents_f32 = (latents / PIPE.vae.config.scaling_factor).to(torch.float32)
-                img_tensor = PIPE.vae.decode(latents_f32, return_dict=False)[0]
-                img = PIPE.image_processor.postprocess(img_tensor, output_type="pil")[0]
-            else:
-                img = PIPE(
-                    prompt=compiled_prompt,
-                    negative_prompt=req.negative_prompt,
-                    num_inference_steps=int(req.steps),
-                    guidance_scale=float(req.cfg_scale),
-                    width=res,
-                    height=res,
-                    generator=gnr,
-                ).images[0]
+    with INFER_LOCK, torch.no_grad():
+        cond_emb = _encode_text_cpu(tokenizer, text_encoder, compiled_prompt).to(DEVICE_OBJ, dtype=DTYPE_MAIN)
+        uncond_emb = _encode_text_cpu(tokenizer, text_encoder, req.negative_prompt).to(DEVICE_OBJ, dtype=DTYPE_MAIN)
+
+        gnr = torch.Generator(device="cpu").manual_seed(int(req.seed))
+        latents_cpu = torch.randn((1, 4, res // 8, res // 8), generator=gnr, device="cpu", dtype=torch.float32)
+        scheduler.set_timesteps(int(req.steps))
+        latents_cpu = latents_cpu * scheduler.init_noise_sigma
+
+        guidance = float(req.cfg_scale)
+        try:
+            for t in scheduler.timesteps:
+                latent_scaled = scheduler.scale_model_input(latents_cpu, t).to(DEVICE_OBJ, dtype=DTYPE_MAIN)
+                t_dev = t.to(DEVICE_OBJ)
+                out_u = unet(latent_scaled, t_dev, encoder_hidden_states=uncond_emb, return_dict=False)[0]
+                eps_uncond = out_u.cpu().float()
+                del out_u
+                out_c = unet(latent_scaled, t_dev, encoder_hidden_states=cond_emb, return_dict=False)[0]
+                eps_cond = out_c.cpu().float()
+                del out_c, latent_scaled, t_dev
+                eps = eps_uncond + guidance * (eps_cond - eps_uncond)
+                latents_cpu = scheduler.step(eps, t, latents_cpu, return_dict=False)[0]
+        except RuntimeError as e:
+            raise HTTPException(
+                status_code=400,
+                detail="VRAM GPU 4 GB penuh pada resolusi ini. Silakan gunakan resolusi 384x384 atau 256x256 (512x512 membutuhkan GPU >= 6 GB VRAM).",
+            ) from e
+        finally:
+            del cond_emb, uncond_emb
+
+        latents_scaled = latents_cpu / vae.config.scaling_factor
+        decoded = vae.decode(latents_scaled, return_dict=False)[0]
+        img_arr = ((decoded[0].permute(1, 2, 0).numpy() / 2.0 + 0.5).clip(0.0, 1.0) * 255.0).round().astype(np.uint8)
+        img = Image.fromarray(img_arr)
 
     elapsed = round(time.time() - t0, 2)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")

@@ -13,5 +13,5 @@ Aplikasi sederhana untuk mencoba **prompt asal/bebas** menghasilkan motif batik 
 4. Ketik prompt bebas apa saja, klik **Generate Motif Batik**, dan hasilnya otomatis tersimpan di folder `hasil_lokal/` sekaligus bisa diunduh lewat tombol **Download Hasil (PNG)**.
 
 ## Catatan untuk GPU 4 GB VRAM (AMD Radeon RX 6500M)
-- Menggunakan `torch-directml` (`Python 3.12`) dengan mode `float16` pada U-Net/CLIP, `float32` pada VAE (menghindari *NaN* hitam pada DirectML), serta `attention_slicing("max")` dan `vae_slicing()` agar aman di batas 4 GB VRAM.
-- Resolusi bawaan **`384 × 384`** disarankan untuk generasi cepat dan stabil; opsi **`512 × 512`** tetap tersedia untuk detail maksimal.
+- Menggunakan `torch-directml` (`Python 3.12`) dengan U-Net `float16` pada GPU DirectML memakai `SlicedAttnProcessor(slice_size=1)` dan `chunk_feed_forward(chunk_size=4)`, sedangkan CLIP Text Encoder & VAE dijalankan dalam `float32` di CPU dengan *streaming loader* non-`mmap` (menghindari *NaN* hitam pada DirectML serta menghemat *pagefile*/RAM Windows).
+- Resolusi **`384 × 384`** (rekomendasi) dan **`256 × 256`** (cepat) telah terverifikasi stabil pada GPU 4 GB VRAM AMD Radeon RX 6500M; opsi **`512 × 512`** membutuhkan GPU dengan VRAM ≥ 6 GB.

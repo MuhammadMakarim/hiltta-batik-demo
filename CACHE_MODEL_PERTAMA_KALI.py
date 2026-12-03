@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
-"""Jalankan skrip ini SEKALI SAJA saat ada internet untuk mengunduh sisa bobot dasar
-(text_encoder, tokenizer, vae, scheduler) ke cache Hugging Face lokal agar selanjutnya
-100% bisa dijalankan tanpa koneksi internet (offline).
+"""Jalankan skrip ini SEKALI SAJA saat ada internet untuk mengunduh bobot dasar
+(unet, text_encoder, tokenizer, vae, scheduler) ke cache Hugging Face lokal
+menggunakan snapshot_download (hemat RAM) agar selanjutnya 100% offline.
 """
 
-from diffusers import AutoencoderKL, DDIMScheduler, UNet2DConditionModel
-from transformers import CLIPTextModel, CLIPTokenizer
+import os
+import sys
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+from huggingface_hub import snapshot_download
 
 DB_REPO = "madmasyhur/sd-batik-dreambooth"
 BASE_REPO = "izzudd/sd-batik-llava"
 
-print("1/4 Mengunduh/memverifikasi UNet & Text Encoder...")
-UNet2DConditionModel.from_pretrained(DB_REPO, subfolder="unet")
-CLIPTextModel.from_pretrained(DB_REPO, subfolder="text_encoder")
-CLIPTokenizer.from_pretrained(DB_REPO, subfolder="tokenizer")
+print("1/2 Mengunduh/memverifikasi cache DreamBooth (unet, text_encoder, tokenizer)...", flush=True)
+p1 = snapshot_download(
+    DB_REPO,
+    allow_patterns=["training_state.json", "unet/*", "text_encoder/*", "tokenizer/*"],
+)
+print("    OK:", p1, flush=True)
 
-print("2/4 Mengunduh/memverifikasi VAE & DDIM Scheduler...")
-AutoencoderKL.from_pretrained(BASE_REPO, subfolder="vae")
-DDIMScheduler.from_pretrained(BASE_REPO, subfolder="scheduler")
-
-print("[SELESAI] Seluruh model dasar sudah tersimpan di cache lokal Hugging Face. Anda siap menjalankan generator 100% offline!")
+print("2/2 Mengunduh/memverifikasi cache VAE & Scheduler...", flush=True)
+p2 = snapshot_download(
+    BASE_REPO,
+    allow_patterns=["vae/*", "scheduler/*"],
+)
+print("    OK:", p2, flush=True)
+print("[SELESAI] Seluruh file model dasar sudah lengkap di cache lokal Hugging Face. Siap 100% offline!", flush=True)
+sys.stdout.flush()
